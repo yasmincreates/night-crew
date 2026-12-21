@@ -35,3 +35,7 @@ review in the morning.
 ```sh
 node src/index.mjs
 ```
+
+## Licence
+
+Released under the MIT License. See [LICENSE](LICENSE).
