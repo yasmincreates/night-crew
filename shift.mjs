@@ -167,7 +167,7 @@ function fixerRunBatch() {
     log('fix_started', { key: issue.key, file: issue.file, line: issue.line })
     const res = run('tirion', args, { timeout: 660_000 })
     const after = worktreeFingerprint()
-    const touched = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((file) => before[file] !== after[file]).sort()
+    const touched = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter((file) => before[file] !== after[file]).sort((a, b) => a.localeCompare(b))
     const diffStat = git('diff', '--stat', 'HEAD').stdout.trim()
     let result = null
     try { result = JSON.parse(res.stdout) } catch { result = { raw: res.stdout.slice(-2000) } }
