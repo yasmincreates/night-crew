@@ -5,5 +5,8 @@
   "type": "module",
   "engines": {
     "node": ">=22.18"
+  },
+  "dependencies": {
+    "@future-agi/omega-core": "1.0.1"
   }
 }
