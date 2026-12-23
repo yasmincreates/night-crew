@@ -38,6 +38,17 @@ const htmlPath = join('runs', `${id}.html`)
 const logPath = join('runs', `${id}.jsonl`)
 // Shared across runs: every issue key a real (non-dry-run) Fixer attempt has sent to Tirion.
 const attemptedPath = join('runs', 'attempted-issues.json')
+// Written by voice.mjs; read once at the start of a run and copied into this run's data.
+const handoverPath = join('runs', 'handover.json')
+function readHandover() {
+  if (!existsSync(handoverPath)) return null
+  try {
+    const saved = JSON.parse(readFileSync(handoverPath, 'utf8'))
+    return typeof saved.text === 'string' && saved.text.trim() ? { text: saved.text.trim(), savedAt: saved.savedAt ?? null } : null
+  } catch {
+    return null
+  }
+}
 if (existsSync(reportPath) || (mode === 'start' && existsSync(logPath))) {
   throw new Error('Run ID already used. Resume an unfinished shift or choose a fresh ID.')
 }
@@ -264,6 +275,7 @@ function finish(note) {
   const lines = [
     `# Night Crew morning report: ${id}`,
     '',
+    ...(data.handover ? ['## Your handover', '', ...data.handover.text.split(/\r?\n/).map((l) => `> ${l}`), '', `_Handed over ${data.handover.savedAt ?? 'at an unknown time'}._`, ''] : []),
     `> **Seeded demo target.** \`night-crew-target\` (SonarQube Cloud project \`${scout.projectKey}\`) is a demo repository seeded with deliberate tech debt. It is not a production codebase.`,
     '',
     `- Mode: ${fixer.dryRun ? '**DRY RUN** (no Tirion calls, no changes made)' : 'live fix'}`,
@@ -392,11 +404,14 @@ function htmlReport(data, note) {
   ul { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 10px 10px 30px; margin: 0; }
   li { margin: 4px 0; } .reason { color: var(--muted); } .none { color: var(--muted); font-style: italic; }
   footer { margin-top: 36px; color: var(--muted); font-size: 13px; }
+  .handover { background: #f3eefc; border: 1px solid #d9ccf3; border-radius: 8px; padding: 4px 16px 10px; margin: 16px 0; }
+  .handover h2 { border: 0; margin: 12px 0 6px; } .handover p { white-space: pre-wrap; margin: 0 0 8px; }
 </style>
 </head>
 <body>
 <main>
 <h1>Night Crew morning report</h1>
+${data.handover ? `<section class="handover"><h2>Your handover</h2><p>${esc(data.handover.text)}</p><p class="meta">Handed over ${esc(data.handover.savedAt ?? 'at an unknown time')}</p></section>` : ''}
 <p class="meta">Run <code>${esc(id)}</code> &middot; ${fixer.dryRun ? '<strong>DRY RUN</strong> (no Tirion calls, no changes made)' : 'live fix'} &middot; model ${esc(config.model ?? 'scripted fixture')} &middot; MAX_FIXES ${esc(fixer.maxFixes)} &middot; target <code>${esc(target)}</code></p>
 <div class="demo">Seeded demo target. <code>night-crew-target</code> (SonarQube Cloud project <code>${esc(scout.projectKey)}</code>) is a demo repository seeded with deliberate tech debt. It is not a production codebase.</div>
 ${fixer.noNewWork ? '<p class="notice"><strong>No new fixable work.</strong> Every fixable issue was already attempted in an earlier run; nothing was fixed or verified this shift.</p>' : ''}
@@ -716,6 +731,8 @@ if (mode === 'resume') {
 } else {
   log('started', { ...config, target, provider: config.model ?? 'scripted-fixture' })
   mark('started')
+  const handover = readHandover()
+  if (handover) saveData({ handover })
   result = await runner.run(workflow, { input: { runId: id, ...config } })
 }
 

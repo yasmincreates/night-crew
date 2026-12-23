@@ -131,6 +131,26 @@ Resume an unfinished shift with the same settings it started with:
 node shift.mjs resume night-1
 ```
 
+### Voice handover
+
+Before bed, leave the crew a note:
+
+```powershell
+node voice.mjs   # prints http://localhost:4317
+```
+
+Open the page, tap the mic and speak (or type), edit the text if needed, then
+tap **hand over**. It is saved with a timestamp to `runs/handover.json`. Start
+the shift as usual; each run that starts while the file exists puts the text
+at the top of its markdown and HTML morning reports under "Your handover".
+Speech recognition needs Chrome or Edge; typing works in any browser.
+
+Live interface (demo): https://yasmincreates.github.io/night-crew/ . It goes
+live once GitHub Pages is enabled for this repository from the `docs` folder.
+That page (`docs/index.html`) is a static copy: the status tiles are a
+hard-coded snapshot from a real overnight pass, and a handover is kept in your
+browser only. Nothing is sent anywhere.
+
 ### Console output
 
 The console shows an ASCII-art start banner, one labelled line per step (`[Scout]`,
