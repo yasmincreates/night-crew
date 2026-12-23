@@ -13,11 +13,16 @@ $masterLog = Join-Path $PSScriptRoot 'runs/overnight-master.log'
 # Decode node's UTF-8 output (banner dash, summary box) correctly when piped.
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
+# Keep colour on the console even though node's output is piped; the master log gets
+# the same lines with ANSI codes stripped so it stays readable. NO_COLOR still wins.
+# (Node warns when both are set, so FORCE_COLOR is only set without NO_COLOR.)
+if (-not $env:NO_COLOR) { $env:FORCE_COLOR = '1' }
+
 $env:DRY_RUN = '0'
 $env:MAX_FIXES = '1'
 
 function Write-Master([string]$line) {
-  Add-Content -LiteralPath $masterLog -Value $line -Encoding utf8
+  Add-Content -LiteralPath $masterLog -Value ($line -replace '\x1b\[[0-9;]*m', '') -Encoding utf8
   Write-Host $line
 }
 function Stamp { (Get-Date).ToString('yyyy-MM-ddTHH:mm:ssK') }

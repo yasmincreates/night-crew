@@ -47,7 +47,12 @@ tirion -C <target> --access workspace --prompt-permission-mode fail-on-ask \
 ```
 
 It records Tirion's exit code, the files the fix touched and `git diff --stat`.
-It refuses to start a fix in a target with uncommitted changes. With
+Before each fix it checks the target worktree and logs `worktree_check` with
+the case: `clean`, `own-candidate-patches` (every uncommitted change is in a
+file belonging to an issue in `runs/attempted-issues.json`, i.e. our own
+earlier candidate patches, so the fix goes ahead on top of them) or
+`foreign-changes` (other files are changed; the fix is refused and the reason
+names those files). With
 `DRY_RUN=1` it only logs the command it would run and calls nothing.
 
 **Skip-attempted rule.** `runs/attempted-issues.json` lists every issue key a
@@ -91,7 +96,8 @@ merge-ready. It is not implemented yet.
 
 - Node.js >= 22.18
 - `tirion` on `PATH` (only for live fixes)
-- A clean git worktree in `TARGET_REPO`
+- A git worktree in `TARGET_REPO` with no uncommitted changes other than
+  Night Crew's own candidate patches
 
 ```sh
 npm ci
@@ -127,11 +133,12 @@ node shift.mjs resume night-1
 
 ### Console output
 
-The console shows a start banner, one labelled line per step (`[Scout]`,
+The console shows an ASCII-art start banner, one labelled line per step (`[Scout]`,
 `[Fixer]`, `[Verifier]`, `[Report]`, plus `[Checkpoint]`, `[Resume]` and
-`[Drill]`) and a closing summary box. Colours are used only on a terminal and
-are turned off by `NO_COLOR=1`; piped output (as in the overnight master log)
-is plain text. The raw JSON events are still written to `runs/<run-id>.jsonl`.
+`[Drill]`) and a closing summary box. Colours are used on a terminal, or when piped
+if `FORCE_COLOR` is set (`FORCE_COLOR=0` turns them off); `NO_COLOR=1` always
+turns them off. `overnight.ps1` sets `FORCE_COLOR=1` for a coloured console
+and strips the colour codes from `runs/overnight-master.log`. The raw JSON events are still written to `runs/<run-id>.jsonl`.
 
 ### Overnight launcher
 
@@ -150,9 +157,9 @@ Get-Content runs/overnight-master.log -Tail 40
 
 If script execution is blocked, run it with
 `powershell -ExecutionPolicy Bypass -File .\overnight.ps1`. Fixes are never
-committed, so the target is dirty after a successful pass; commit or stash the
-candidate between passes, or later passes will refuse to fix (logged as
-`fix_skipped`).
+committed, so candidate patches pile up in the target overnight; later passes
+still fix because those files belong to attempted issues. Any other
+uncommitted change makes a pass refuse (logged as `fix_skipped`).
 
 ### Recovery drill
 

@@ -148,6 +148,16 @@ function worktreeFingerprint() {
   return map
 }
 
+// Dirty-tree rule: uncommitted changes are allowed only in files that belong to
+// already-attempted issues (our own candidate patches); any other change refuses the fix.
+function worktreeCheck() {
+  const dirty = Object.keys(worktreeFingerprint()).sort((a, b) => a.localeCompare(b))
+  if (!dirty.length) return { case: 'clean', files: [], foreign: [] }
+  const own = new Set(loadAttempted().map((entry) => entry.file))
+  const foreign = dirty.filter((file) => !own.has(file))
+  return { case: foreign.length ? 'foreign-changes' : 'own-candidate-patches', files: dirty, foreign }
+}
+
 function fixerRunBatch() {
   const data = loadData()
   if (!data.scout) throw new Error('Scout has not produced a queue.')
@@ -166,9 +176,10 @@ function fixerRunBatch() {
   for (const issue of skippedAttempted) log('skipped_already_attempted', issue)
   if (noNewWork) log('no_new_fixable_work', { fixable: fixable.length, alreadyAttempted: skippedAttempted.length })
 
-  const startDirty = !config.dryRun && Object.keys(worktreeFingerprint()).length > 0
   for (const issue of picks) {
     if (attempts.some((attempt) => attempt.key === issue.key)) continue // already done before a resume
+    const tree = worktreeCheck()
+    log('worktree_check', { key: issue.key, ...tree })
     const args = ['-C', target, '--access', 'workspace', '--prompt-permission-mode', 'fail-on-ask',
       '--timeout', '600', '--format', 'result-json', '--prompt', fixPrompt(issue)]
     if (config.dryRun) {
@@ -177,9 +188,10 @@ function fixerRunBatch() {
       save()
       continue
     }
-    if (startDirty) {
-      log('fix_skipped', { key: issue.key, reason: 'target worktree had uncommitted changes before the shift' })
-      attempts.push({ key: issue.key, file: issue.file, skipped: 'Target worktree had uncommitted changes before the shift; refusing to mix them with a fix.' })
+    if (tree.case === 'foreign-changes') {
+      const reason = `Target worktree has uncommitted changes in files that do not belong to already-attempted issues: ${tree.foreign.join(', ')}; refusing to mix them with a fix.`
+      log('fix_skipped', { key: issue.key, reason, foreign: tree.foreign })
+      attempts.push({ key: issue.key, file: issue.file, skipped: reason })
       save()
       continue
     }
@@ -434,9 +446,11 @@ ${live.length ? live.map((a) => `<p><code>${esc(a.key)}</code> (exit ${esc(a.exi
 }
 
 // ---------- Console (presentation only; runs/<id>.jsonl keeps the raw events) ----------
-// ANSI colour only on a TTY and only when NO_COLOR is unset or empty, so the
-// overnight master log (stdout piped) gets plain text.
-const useColor = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR
+// Colour: NO_COLOR (non-empty) always wins; FORCE_COLOR turns colour on when piped
+// (FORCE_COLOR=0 or false turns it off); otherwise colour only on a TTY.
+// overnight.ps1 sets FORCE_COLOR=1 and strips the codes before writing the master log.
+const forceColor = process.env.FORCE_COLOR
+const useColor = !process.env.NO_COLOR && (forceColor === undefined ? Boolean(process.stdout.isTTY) : !['0', 'false'].includes(forceColor.toLowerCase()))
 const paint = (...codes) => (text) => (useColor ? `\x1b[${codes.join(';')}m${text}\x1b[0m` : String(text))
 const c = { bold: paint(1), dim: paint(2), red: paint(31), green: paint(32), yellow: paint(33), blue: paint(34), magenta: paint(35), cyan: paint(36), boldGreen: paint(1, 32), boldRed: paint(1, 31) }
 const TAGS = { Scout: c.cyan, Fixer: c.magenta, Verifier: c.blue, Report: c.green, Checkpoint: c.dim, Resume: c.yellow, Drill: c.yellow, Shift: c.bold }
@@ -448,11 +462,56 @@ const issueFor = (key) => loadData().scout?.queue.find((q) => q.key === key) ?? 
 const gateText = (gate) => (gate === 'OK' ? c.green(gate) : gate === 'ERROR' ? c.red(gate) : c.yellow(gate ?? 'UNKNOWN'))
 const out = (tag, text) => console.log(`${(TAGS[tag] ?? c.bold)(`[${tag}]`.padEnd(13))}${text}`)
 
+// Crescent moon (columns before MOON_W), sonar arcs ')' and stars ('*', '+', '.').
+const MOON_W = 13
+const SKY = [
+  "     _..._       *           .        +         .",
+  "   .'  .-'`         .   *          .        *",
+  "  /   /       )    )     )      )         .",
+  " |   |         )    )     )      )    +",
+  " |   |         )    )     )      )        *",
+  "  \\   \\       )    )     )      )      .",
+  "   '.  '-._        +           .           *",
+  "     `\"\"\"`    .        *              .",
+]
+const GLYPHS = {
+  N: ['#   #', '##  #', '# # #', '#  ##', '#   #'],
+  I: ['###', ' # ', ' # ', ' # ', '###'],
+  G: [' ####', '#    ', '#  ##', '#   #', ' ### '],
+  H: ['#   #', '#   #', '#####', '#   #', '#   #'],
+  T: ['#####', '  #  ', '  #  ', '  #  ', '  #  '],
+  C: [' ####', '#    ', '#    ', '#    ', ' ####'],
+  R: ['#### ', '#   #', '#### ', '#  # ', '#   #'],
+  E: ['#####', '#    ', '#### ', '#    ', '#####'],
+  W: ['#   #', '#   #', '# # #', '## ##', '#   #'],
+}
+const blockText = (text) => [0, 1, 2, 3, 4].map((row) => text.split(' ')
+  .map((word) => [...word].map((ch) => GLYPHS[ch][row]).join('  ')).join('     ').replaceAll('#', '█'))
+function skyLine(line) {
+  const colourOf = (ch, i) => (ch === ' ' ? null : i < MOON_W ? 'moon' : '*+.'.includes(ch) ? 'star' : ch === ')' ? 'arc' : null)
+  const paintOf = { moon: c.cyan, star: c.yellow, arc: c.blue }
+  let result = ''
+  let run = ''
+  let current = null
+  const flush = () => { result += current ? paintOf[current](run) : run; run = '' }
+  ;[...line].forEach((ch, i) => {
+    const next = colourOf(ch, i)
+    if (next !== current && ch !== ' ') { flush(); current = next }
+    run += ch
+  })
+  flush()
+  return result
+}
+
 function banner(settings) {
-  const rule = '═'.repeat(62)
-  console.log(c.bold(rule))
-  console.log(c.bold('NIGHT CREW — overnight tech-debt crew that refuses to merge'))
-  console.log(c.bold(rule))
+  console.log('')
+  for (const line of SKY) console.log(`  ${skyLine(line)}`)
+  console.log('')
+  for (const line of blockText('NIGHT CREW')) console.log(`  ${c.bold(line)}`)
+  console.log('')
+  console.log(`  ${c.bold('overnight tech-debt crew that refuses to merge')}`)
+  console.log(`  ${c.dim('Scout -> Fixer -> Verifier | SonarQube gate decides')}`)
+  console.log('')
   const row = (label, value) => console.log(`  ${c.dim(label.padEnd(18))}${value}`)
   row('Run id', c.bold(id))
   row('Target repo', target)
@@ -528,6 +587,10 @@ function render(event, d) {
       return out('Fixer', c.dim(`skip ${plain(spot(d.file, d.line))} already attempted${d.previousRun ? ` in run ${d.previousRun}` : ''}`))
     case 'no_new_fixable_work':
       return out('Fixer', c.yellow(`No new fixable work: all ${d.fixable} fixable issue(s) were already attempted.`))
+    case 'worktree_check':
+      if (d.case === 'clean') return out('Fixer', c.dim('target worktree clean'))
+      if (d.case === 'own-candidate-patches') return out('Fixer', `target has our own candidate patch(es) in ${d.files.join(', ')}; allowed, fixing on top`)
+      return out('Fixer', c.red(`target has uncommitted changes outside attempted issues: ${d.foreign.join(', ')}`))
     case 'dry_run_would_fix':
       return out('Fixer', `would fix ${spot(d.file, d.line)} ${short(issueFor(d.key).message, 80)} ${c.yellow('(dry run: no Tirion call)')}`)
     case 'fix_skipped': {
