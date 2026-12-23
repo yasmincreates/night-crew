@@ -125,6 +125,14 @@ Resume an unfinished shift with the same settings it started with:
 node shift.mjs resume night-1
 ```
 
+### Console output
+
+The console shows a start banner, one labelled line per step (`[Scout]`,
+`[Fixer]`, `[Verifier]`, `[Report]`, plus `[Checkpoint]`, `[Resume]` and
+`[Drill]`) and a closing summary box. Colours are used only on a terminal and
+are turned off by `NO_COLOR=1`; piped output (as in the overnight master log)
+is plain text. The raw JSON events are still written to `runs/<run-id>.jsonl`.
+
 ### Overnight launcher
 
 `overnight.ps1` sets `DRY_RUN=0` and `MAX_FIXES=1`, then runs one live pass

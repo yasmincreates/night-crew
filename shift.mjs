@@ -45,7 +45,7 @@ if (existsSync(reportPath) || (mode === 'start' && existsSync(logPath))) {
 function log(event, details = {}) {
   const line = JSON.stringify({ at: new Date().toISOString(), id, event, ...details })
   appendFileSync(logPath, `${line}\n`)
-  console.log(line)
+  say(event, details)
 }
 
 function atomicWrite(path, body) {
@@ -431,6 +431,146 @@ ${live.length ? live.map((a) => `<p><code>${esc(a.key)}</code> (exit ${esc(a.exi
 </body>
 </html>
 `
+}
+
+// ---------- Console (presentation only; runs/<id>.jsonl keeps the raw events) ----------
+// ANSI colour only on a TTY and only when NO_COLOR is unset or empty, so the
+// overnight master log (stdout piped) gets plain text.
+const useColor = Boolean(process.stdout.isTTY) && !process.env.NO_COLOR
+const paint = (...codes) => (text) => (useColor ? `\x1b[${codes.join(';')}m${text}\x1b[0m` : String(text))
+const c = { bold: paint(1), dim: paint(2), red: paint(31), green: paint(32), yellow: paint(33), blue: paint(34), magenta: paint(35), cyan: paint(36), boldGreen: paint(1, 32), boldRed: paint(1, 31) }
+const TAGS = { Scout: c.cyan, Fixer: c.magenta, Verifier: c.blue, Report: c.green, Checkpoint: c.dim, Resume: c.yellow, Drill: c.yellow, Shift: c.bold }
+const LABELS = { candidate: ['CANDIDATE', c.boldGreen], 'needs-human': ['NEEDS-HUMAN', c.boldRed], 'merge-ready': ['MERGE-READY', c.boldGreen], 'not-attempted': ['NOT-ATTEMPTED', c.yellow] }
+const plain = (text) => String(text).replace(/\x1b\[[0-9;]*m/g, '')
+const short = (text, max = 110) => { const s = String(text ?? '').replace(/\s+/g, ' ').trim(); return s.length > max ? `${s.slice(0, max - 1)}…` : s }
+const spot = (file, line) => c.bold(`${file ?? '?'}:${line ?? '?'}`)
+const issueFor = (key) => loadData().scout?.queue.find((q) => q.key === key) ?? { key, file: '?', line: null, message: '' }
+const gateText = (gate) => (gate === 'OK' ? c.green(gate) : gate === 'ERROR' ? c.red(gate) : c.yellow(gate ?? 'UNKNOWN'))
+const out = (tag, text) => console.log(`${(TAGS[tag] ?? c.bold)(`[${tag}]`.padEnd(13))}${text}`)
+
+function banner(settings) {
+  const rule = '═'.repeat(62)
+  console.log(c.bold(rule))
+  console.log(c.bold('NIGHT CREW — overnight tech-debt crew that refuses to merge'))
+  console.log(c.bold(rule))
+  const row = (label, value) => console.log(`  ${c.dim(label.padEnd(18))}${value}`)
+  row('Run id', c.bold(id))
+  row('Target repo', target)
+  row('SonarQube project', settings.projectKey)
+  row('Mode', settings.dryRun ? c.yellow('DRY RUN (no Tirion calls, no changes)') : c.red('LIVE (Tirion edits the target, never commits)'))
+  row('MAX_FIXES', settings.maxFixes)
+  row('Agent model', settings.model ?? 'scripted fixture')
+  row('Evidence log', logPath)
+  console.log('')
+}
+
+function box(lines) {
+  const width = Math.max(...lines.map((l) => plain(l).length))
+  console.log(`┌${'─'.repeat(width + 2)}┐`)
+  for (const l of lines) console.log(`│ ${l}${' '.repeat(width - plain(l).length)} │`)
+  console.log(`└${'─'.repeat(width + 2)}┘`)
+}
+
+function summaryBox(paths) {
+  const { scout, fixer, verifier } = loadData()
+  const count = (status) => verifier.verdicts.filter((v) => v.status === status).length
+  const human = scout.queue.filter((i) => i.verdict === 'needs-human').length + count('needs-human')
+  const skipped = fixer.skippedAttempted ?? []
+  const done = new Set([...fixer.attempts.map((a) => a.key), ...skipped.map((s) => s.key)])
+  const waiting = scout.queue.filter((i) => i.verdict === 'fixable' && !done.has(i.key)).length
+  const row = (label, value) => `${label.padEnd(19)}${value}`
+  box([
+    c.bold(`Shift summary: ${id}${fixer.dryRun ? ' (dry run)' : ''}`),
+    '',
+    row('Candidates', c.green(count('candidate'))),
+    row('Merge-ready', count('merge-ready')),
+    row('Needs human', human ? c.red(human) : human),
+    row('Already attempted', skipped.length),
+    row('Still queued', waiting),
+    ...(fixer.noNewWork ? ['', c.yellow('No new fixable work: every fixable issue was already attempted.')] : []),
+    '',
+    row('Report (md)', paths.report),
+    row('Report (html)', paths.html),
+    '',
+    c.bold('Nothing committed, pushed or merged.'),
+  ])
+}
+
+let lastCheckpointShown = null
+function render(event, d) {
+  switch (event) {
+    case 'started': return banner(d)
+    case 'resuming':
+      banner(config)
+      return out('Resume', `Resuming from checkpoint; next step: ${c.bold((d.next ?? []).join(', ') || 'none')}`)
+    case 'checkpoint_saved': {
+      // The runner can emit the same checkpoint twice; show it once (the JSONL keeps both).
+      const signature = JSON.stringify([d.completed, d.next])
+      if (signature === lastCheckpointShown) return
+      lastCheckpointShown = signature
+      const last = d.completed?.at(-1) ?? 'nothing'
+      out('Checkpoint', c.dim(`saved after ${last} → next: ${(d.next ?? []).join(', ') || 'done'}`))
+      if (last === 'verifier' && !loadData().verifier?.verdicts.length) {
+        out('Verifier', loadData().fixer?.noNewWork ? c.yellow('Nothing to verify: no new fixable work.') : 'Nothing to verify.')
+      }
+      return
+    }
+    case 'drill_pause':
+      return out('Drill', c.yellow(`Pausing ${d.seconds}s after the Scout checkpoint (pid ${d.pid}). Press Ctrl+C now, then: node shift.mjs resume ${id}`))
+    case 'quality_gate_unavailable':
+      return out('Scout', c.yellow(`Quality gate unavailable: ${short(d.error)}`))
+    case 'scout_queued': {
+      const earlier = new Set(loadAttempted().filter((e) => e.runId !== id).map((e) => e.key))
+      const already = (loadData().scout?.queue ?? []).filter((i) => i.verdict === 'fixable' && earlier.has(i.key)).length
+      return out('Scout', `${c.bold(d.before)} open issues · fixable ${d.fixable} / needs-human ${d.needsHuman} / already-attempted ${already} · target gate ${gateText(d.qualityGate)}`)
+    }
+    case 'skipped_already_attempted':
+      return out('Fixer', c.dim(`skip ${plain(spot(d.file, d.line))} already attempted${d.previousRun ? ` in run ${d.previousRun}` : ''}`))
+    case 'no_new_fixable_work':
+      return out('Fixer', c.yellow(`No new fixable work: all ${d.fixable} fixable issue(s) were already attempted.`))
+    case 'dry_run_would_fix':
+      return out('Fixer', `would fix ${spot(d.file, d.line)} ${short(issueFor(d.key).message, 80)} ${c.yellow('(dry run: no Tirion call)')}`)
+    case 'fix_skipped': {
+      const i = issueFor(d.key)
+      return out('Fixer', `${c.red('refused')} ${spot(i.file, i.line)}: ${short(d.reason)}`)
+    }
+    case 'fix_started': {
+      const i = issueFor(d.key)
+      return out('Fixer', `fixing ${spot(d.file, d.line)} ${short(i.message, 80)} — running Tirion…`)
+    }
+    case 'fix_finished': {
+      const i = issueFor(d.key)
+      const code = d.exitCode === 0 ? c.green('exit 0') : c.red(`exit ${d.exitCode}`)
+      return out('Fixer', `Tirion ${code} for ${spot(i.file, i.line)}; touched: ${d.touched?.join(', ') || 'nothing'}`)
+    }
+    case 'verified': {
+      const i = issueFor(d.key)
+      const [label, colour] = LABELS[d.status] ?? [String(d.status).toUpperCase(), c.bold]
+      return out('Verifier', `${colour(label.padEnd(13))} ${spot(i.file, i.line)}  ${short(d.reason)}`)
+    }
+    case 'stage_failed': {
+      const tag = `${d.stage[0].toUpperCase()}${d.stage.slice(1)}`
+      return out(tag, c.red(`FAILED: ${short(d.detail, 160)}`))
+    }
+    case 'unfinished':
+      out('Shift', c.boldRed(`UNFINISHED (status ${d.status}${d.step ? `, failed at ${d.step}` : ''})`))
+      return box([`Resume after fixing the cause: node shift.mjs resume ${id}`, `Evidence log: ${logPath}`, '', c.bold('Nothing committed, pushed or merged.')])
+    case 'finished':
+      out('Report', `Morning report written: ${d.report} and ${d.html}`)
+      console.log('')
+      return summaryBox(d)
+    default:
+      return out('Shift', c.dim(`${event} ${JSON.stringify(d)}`))
+  }
+}
+
+// Console rendering must never break a shift: fall back to the raw event line.
+function say(event, details) {
+  try {
+    render(event, details)
+  } catch {
+    console.log(JSON.stringify({ event, ...details }))
+  }
 }
 
 // ---------- Omega agents ----------

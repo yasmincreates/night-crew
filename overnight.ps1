@@ -10,6 +10,9 @@ Set-Location -LiteralPath $PSScriptRoot
 New-Item -ItemType Directory -Force -Path 'runs' | Out-Null
 $masterLog = Join-Path $PSScriptRoot 'runs/overnight-master.log'
 
+# Decode node's UTF-8 output (banner dash, summary box) correctly when piped.
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+
 $env:DRY_RUN = '0'
 $env:MAX_FIXES = '1'
 
