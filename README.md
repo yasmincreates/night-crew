@@ -50,6 +50,15 @@ It records Tirion's exit code, the files the fix touched and `git diff --stat`.
 It refuses to start a fix in a target with uncommitted changes. With
 `DRY_RUN=1` it only logs the command it would run and calls nothing.
 
+**Skip-attempted rule.** `runs/attempted-issues.json` lists every issue key a
+real (non-dry-run) Fixer attempt has sent to Tirion, whatever the outcome.
+Fixer picks the first fixable issues whose keys are not in that file, and
+records each key there right after Tirion returns. Dry runs never record
+attempts, and a fix skipped because the target was dirty is not recorded
+either. If every fixable issue has already been attempted, Fixer logs
+`no_new_fixable_work` and the Verifier and morning report say there is no new
+fixable work. Delete an entry (or the file) to let Night Crew retry an issue.
+
 ### Verifier
 For each attempt it checks that Tirion exited 0, that the diff is non-empty and
 touches only the issue's file, and that every changed file still loads with a
@@ -58,8 +67,9 @@ refuse-to-merge rule below). It never commits, pushes or merges.
 
 ### Morning report
 `runs/<run-id>.md` lists the issue count before the shift, the queue, the
-Candidates, Merge-ready and Needs human sections (with reasons), diff stats and
-run timestamps.
+Candidates, Merge-ready and Needs human sections (with reasons), the
+Already attempted (skipped) issues with file and line, diff stats and run
+timestamps.
 
 ## The refuse-to-merge rule
 
@@ -114,6 +124,27 @@ Resume an unfinished shift with the same settings it started with:
 ```powershell
 node shift.mjs resume night-1
 ```
+
+### Overnight launcher
+
+`overnight.ps1` sets `DRY_RUN=0` and `MAX_FIXES=1`, then runs one live pass
+(`node shift.mjs start night-yyyyMMdd-HHmm-<pass>`) every `-SleepSeconds`
+(default 900) until `-Hours` (default 6.5) have passed. Pass start/finish
+lines and all shift output are appended to `runs/overnight-master.log`; a
+failed pass is logged and the loop carries on. Thanks to the skip-attempted
+rule each pass moves on to the next unattempted issue.
+
+```powershell
+.\overnight.ps1                              # full night
+.\overnight.ps1 -Hours 0.05 -SleepSeconds 60  # short test, about 3 passes
+Get-Content runs/overnight-master.log -Tail 40
+```
+
+If script execution is blocked, run it with
+`powershell -ExecutionPolicy Bypass -File .\overnight.ps1`. Fixes are never
+committed, so the target is dirty after a successful pass; commit or stash the
+candidate between passes, or later passes will refuse to fix (logged as
+`fix_skipped`).
 
 ### Recovery drill
 

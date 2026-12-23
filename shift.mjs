@@ -34,7 +34,10 @@ mkdirSync('runs', { recursive: true })
 const checkpointPath = join('runs', `${id}.checkpoint.json`)
 const dataPath = join('runs', `${id}.data.json`)
 const reportPath = join('runs', `${id}.md`)
+const htmlPath = join('runs', `${id}.html`)
 const logPath = join('runs', `${id}.jsonl`)
+// Shared across runs: every issue key a real (non-dry-run) Fixer attempt has sent to Tirion.
+const attemptedPath = join('runs', 'attempted-issues.json')
 if (existsSync(reportPath) || (mode === 'start' && existsSync(logPath))) {
   throw new Error('Run ID already used. Resume an unfinished shift or choose a fresh ID.')
 }
@@ -122,6 +125,13 @@ async function scoutFetchIssues() {
 }
 
 // ---------- Fixer ----------
+const loadAttempted = () => (existsSync(attemptedPath) ? JSON.parse(readFileSync(attemptedPath, 'utf8')).attempted ?? [] : [])
+function recordAttempted(issue, outcome) {
+  const attempted = loadAttempted().filter((entry) => entry.key !== issue.key)
+  attempted.push({ key: issue.key, file: issue.file, line: issue.line, runId: id, outcome, recordedAt: new Date().toISOString() })
+  atomicWrite(attemptedPath, `${JSON.stringify({ attempted }, null, 2)}\n`)
+}
+
 function fixPrompt(issue) {
   return `Fix only this SonarQube issue: ${issue.message} in ${issue.file} line ${issue.line}. Make the smallest correct change, verify the file still loads with node, do not commit, do not fix any other issue.`
 }
@@ -141,9 +151,20 @@ function worktreeFingerprint() {
 function fixerRunBatch() {
   const data = loadData()
   if (!data.scout) throw new Error('Scout has not produced a queue.')
-  const picks = data.scout.queue.filter((issue) => issue.verdict === 'fixable').slice(0, config.maxFixes)
+  // Skip keys attempted by earlier runs. Keys this run recorded itself stay pickable,
+  // so a resumed shift sees the same picks (the attempts check below skips them).
+  const earlier = new Map(loadAttempted().filter((entry) => entry.runId !== id).map((entry) => [entry.key, entry]))
+  const fixable = data.scout.queue.filter((issue) => issue.verdict === 'fixable')
+  const skippedAttempted = fixable.filter((issue) => earlier.has(issue.key))
+    .map((issue) => ({ key: issue.key, file: issue.file, line: issue.line, previousRun: earlier.get(issue.key).runId ?? null }))
+  const fresh = fixable.filter((issue) => !earlier.has(issue.key))
+  const noNewWork = fixable.length > 0 && fresh.length === 0
+  const picks = fresh.slice(0, config.maxFixes)
   const attempts = data.fixer?.attempts ?? []
-  const save = () => saveData({ fixer: { maxFixes: config.maxFixes, dryRun: config.dryRun, attempts } })
+  const save = () => saveData({ fixer: { maxFixes: config.maxFixes, dryRun: config.dryRun, attempts, skippedAttempted, noNewWork } })
+
+  for (const issue of skippedAttempted) log('skipped_already_attempted', issue)
+  if (noNewWork) log('no_new_fixable_work', { fixable: fixable.length, alreadyAttempted: skippedAttempted.length })
 
   const startDirty = !config.dryRun && Object.keys(worktreeFingerprint()).length > 0
   for (const issue of picks) {
@@ -173,11 +194,13 @@ function fixerRunBatch() {
     try { result = JSON.parse(res.stdout) } catch { result = { raw: res.stdout.slice(-2000) } }
     attempts.push({ key: issue.key, file: issue.file, startedAt, finishedAt: new Date().toISOString(), exitCode: res.code, touched, diffStat, stderr: res.stderr.slice(-2000), result })
     save()
+    recordAttempted(issue, `tirion exit ${res.code}`)
     log('fix_finished', { key: issue.key, exitCode: res.code, touched, diffStat })
   }
   save()
   mark('fixer_finished')
-  return { attempted: attempts.length, dryRun: config.dryRun }
+  if (noNewWork) return { attempted: 0, dryRun: config.dryRun, skippedAlreadyAttempted: skippedAttempted.length, message: 'No new fixable work: every fixable issue was already attempted in an earlier run.' }
+  return { attempted: attempts.length, dryRun: config.dryRun, skippedAlreadyAttempted: skippedAttempted.length }
 }
 
 // ---------- Verifier ----------
@@ -215,6 +238,7 @@ function verifierCheck() {
   saveData({ verifier: { verifiedAt: new Date().toISOString(), verdicts } })
   mark('verifier_finished')
   const count = (status) => verdicts.filter((v) => v.status === status).length
+  if (data.fixer.noNewWork) return { message: 'No new fixable work: every fixable issue was already attempted, so nothing was fixed or verified.', candidate: 0, mergeReady: 0, needsHuman: 0, notAttempted: 0 }
   return { candidate: count('candidate'), mergeReady: count('merge-ready'), needsHuman: count('needs-human'), notAttempted: count('not-attempted') }
 }
 
@@ -234,6 +258,7 @@ function finish(note) {
     `- Target repo: \`${target}\``,
     `- Model: ${config.model ?? 'scripted fixture'}`,
     `- MAX_FIXES: ${fixer.maxFixes}`,
+    ...(fixer.noNewWork ? ['', '**No new fixable work.** Every fixable issue was already attempted in an earlier run (see "Already attempted (skipped)"); nothing was fixed or verified this shift.'] : []),
     '',
     '## Before',
     '',
@@ -274,7 +299,13 @@ function finish(note) {
       lines.push(`- ${where(i)} ${i.message}`, '', '  Would run:', '', '  ```', `  ${attempt.command.map((a) => (/\s/.test(a) ? JSON.stringify(a) : a)).join(' ')}`, '  ```', '')
     }
   }
-  const waiting = scout.queue.filter((i) => i.verdict === 'fixable' && !attemptOf.has(i.key))
+  const skipped = fixer.skippedAttempted ?? []
+  lines.push('', '## Already attempted (skipped)', '')
+  lines.push(...(skipped.length
+    ? skipped.map((s) => `- ${where(s)} \`${s.key}\`${s.previousRun ? ` (attempted in run ${s.previousRun})` : ''}`)
+    : ['- None.']))
+  const skippedKeys = new Set(skipped.map((s) => s.key))
+  const waiting = scout.queue.filter((i) => i.verdict === 'fixable' && !attemptOf.has(i.key) && !skippedKeys.has(i.key))
   lines.push('', `## Still queued (beyond MAX_FIXES=${fixer.maxFixes})`, '')
   lines.push(...(waiting.length ? waiting.map((i) => `- ${i.severity} ${where(i)} ${i.message}`) : ['- None.']))
   lines.push('', '## Diff stats', '')
@@ -286,14 +317,127 @@ function finish(note) {
   lines.push('', '## Verifier note', '', String(note).trim(), '')
   lines.push('---', '', 'Night Crew never commits, pushes or merges. Candidates passed local checks only; nothing is merge-ready unless a SonarCloud quality gate passes on the pushed branch/PR.', '')
   atomicWrite(reportPath, lines.join('\n'))
-  log('finished', { report: reportPath })
+  atomicWrite(htmlPath, htmlReport(data, note))
+  log('finished', { report: reportPath, html: htmlPath })
+}
+
+// Presentation only: the same data as the markdown report, as one self-contained page.
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return 'unknown'
+  const s = Math.round(ms / 1000)
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`
+}
+function htmlReport(data, note) {
+  const { scout, fixer, verifier } = data
+  const issueOf = (key) => scout.queue.find((q) => q.key === key) ?? { key, file: '?', line: null, message: '' }
+  const loc = (i) => `<code>${esc(i.file)}:${esc(i.line)}</code>`
+  const verdictsBy = (status) => verifier.verdicts.filter((v) => v.status === status)
+  const scoutHuman = scout.queue.filter((i) => i.verdict === 'needs-human')
+  const verifierHuman = verdictsBy('needs-human')
+  const candidates = verdictsBy('candidate')
+  const ready = verdictsBy('merge-ready')
+  const dry = verdictsBy('not-attempted')
+  const skipped = fixer.skippedAttempted ?? []
+  const times = data.timeline.map((t) => Date.parse(t.at)).filter(Number.isFinite)
+  const duration = times.length ? formatDuration(Math.max(...times) - Math.min(...times)) : 'unknown'
+  const gate = String(scout.qualityGateBefore ?? 'UNKNOWN')
+  const gateClass = gate === 'OK' ? 'ok' : gate === 'ERROR' ? 'bad' : 'warn'
+  const list = (items, empty) => (items.length ? `<ul>${items.map((x) => `<li>${x}</li>`).join('')}</ul>` : `<p class="none">${esc(empty)}</p>`)
+  const tile = (label, value, cls = '') => `<div class="tile ${cls}"><div class="value">${esc(value)}</div><div class="label">${esc(label)}</div></div>`
+  const live = fixer.attempts.filter((a) => !a.dryRun && !a.skipped)
+  const row = (i, n) => `<tr><td>${n + 1}</td><td><span class="sev sev-${esc(i.severity.toLowerCase())}">${esc(i.severity)}</span></td><td>${esc(i.type)}</td><td>${loc(i)}</td><td>${esc(i.message)}</td><td><span class="verdict v-${esc(i.verdict)}">${esc(i.verdict)}</span></td></tr>`
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Night Crew morning report: ${esc(id)}</title>
+<style>
+  :root { color-scheme: light; --ink: #1d2330; --muted: #5b6475; --line: #dde2ea; --bg: #f6f7fa; --card: #fff; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  main { max-width: 1100px; margin: 0 auto; padding: 24px; }
+  h1 { margin: 0 0 4px; font-size: 26px; }
+  h2 { margin: 32px 0 10px; font-size: 19px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+  .meta { color: var(--muted); margin: 0 0 16px; }
+  .demo { background: #fff4d6; border: 2px solid #e0a800; border-radius: 8px; padding: 14px 16px; margin: 16px 0; font-weight: 600; }
+  .notice { background: #e8f0ff; border-left: 4px solid #3b6fd8; padding: 10px 14px; border-radius: 4px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin: 16px 0; }
+  .tile { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px; }
+  .tile .value { font-size: 26px; font-weight: 700; }
+  .tile .label { color: var(--muted); font-size: 13px; }
+  .tile.ok .value { color: #1f8a3b; } .tile.bad .value { color: #c62828; } .tile.warn .value { color: #b26a00; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #eef1f6; font-size: 13px; }
+  code, pre { font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+  pre { background: #1d2330; color: #e8ecf3; padding: 10px 12px; border-radius: 6px; overflow-x: auto; }
+  .sev, .verdict { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; }
+  .sev-blocker, .sev-critical { background: #fde2e2; color: #a61b1b; } .sev-major { background: #fff0d9; color: #8a5300; }
+  .sev-minor, .sev-info { background: #e6ecf5; color: #3d4b63; }
+  .v-fixable { background: #e2f5e7; color: #1f6d34; } .v-needs-human { background: #fde2e2; color: #a61b1b; }
+  ul { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 10px 10px 30px; margin: 0; }
+  li { margin: 4px 0; } .reason { color: var(--muted); } .none { color: var(--muted); font-style: italic; }
+  footer { margin-top: 36px; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>Night Crew morning report</h1>
+<p class="meta">Run <code>${esc(id)}</code> &middot; ${fixer.dryRun ? '<strong>DRY RUN</strong> (no Tirion calls, no changes made)' : 'live fix'} &middot; model ${esc(config.model ?? 'scripted fixture')} &middot; MAX_FIXES ${esc(fixer.maxFixes)} &middot; target <code>${esc(target)}</code></p>
+<div class="demo">Seeded demo target. <code>night-crew-target</code> (SonarQube Cloud project <code>${esc(scout.projectKey)}</code>) is a demo repository seeded with deliberate tech debt. It is not a production codebase.</div>
+${fixer.noNewWork ? '<p class="notice"><strong>No new fixable work.</strong> Every fixable issue was already attempted in an earlier run; nothing was fixed or verified this shift.</p>' : ''}
+<section class="tiles" aria-label="Snapshot">
+${tile('Issues before', scout.beforeCount)}
+${tile('Candidates', candidates.length)}
+${tile('Needs human', scoutHuman.length + verifierHuman.length)}
+${tile('Already attempted', skipped.length)}
+${tile('Target quality gate', gate, gateClass)}
+${tile('Run duration', duration)}
+</section>
+<p class="meta">Issues fetched ${esc(scout.fetchedAt)}. Quality gate is from the last SonarCloud analysis of the target.</p>
+
+<h2>Queue (by severity)</h2>
+<table>
+<thead><tr><th>#</th><th>Severity</th><th>Type</th><th>Location</th><th>Issue</th><th>Scout verdict</th></tr></thead>
+<tbody>${scout.queue.map(row).join('\n')}</tbody>
+</table>
+
+<h2>Candidates (fixed, local checks passed, awaiting quality gate)</h2>
+${list(candidates.map((v) => { const i = issueOf(v.key); return `${loc(i)} ${esc(i.message)} <span class="reason">${esc(v.reason)}</span>` }), 'None.')}
+
+<h2>Merge-ready</h2>
+${list(ready.map((v) => { const i = issueOf(v.key); return `${loc(i)} ${esc(i.message)} <span class="reason">${esc(v.reason)}</span>` }), 'None. Merge-ready requires a passing SonarCloud quality gate on a pushed branch/PR; Night Crew does not push yet.')}
+
+<h2>Needs human</h2>
+${list([
+    ...scoutHuman.map((i) => `${loc(i)} ${esc(i.message)} <strong>(Scout)</strong> <span class="reason">${esc(i.reason)}</span>`),
+    ...verifierHuman.map((v) => { const i = issueOf(v.key); return `${loc(i)} ${esc(i.message)} <strong>(Verifier)</strong> <span class="reason">${esc(v.reason)}</span>` }),
+  ], 'None.')}
+${dry.length ? `\n<h2>Not attempted (dry run)</h2>\n${list(dry.map((v) => { const i = issueOf(v.key); return `${loc(i)} ${esc(i.message)} <span class="reason">${esc(v.reason)}</span>` }), 'None.')}` : ''}
+
+<h2>Already attempted (skipped)</h2>
+${list(skipped.map((s) => `${loc(s)} <code>${esc(s.key)}</code> <span class="reason">Already attempted${s.previousRun ? ` in run ${esc(s.previousRun)}` : ' in an earlier run'}; skipped so the shift moves to new work.</span>`), 'None.')}
+
+<h2>Diff stats</h2>
+${live.length ? live.map((a) => `<p><code>${esc(a.key)}</code> (exit ${esc(a.exitCode)}, touched: ${esc(a.touched.join(', ') || 'nothing')})</p><pre>${esc(a.diffStat || '(empty diff)')}</pre>`).join('\n') : '<p class="none">No changes made in the target.</p>'}
+
+<h2>Verifier note</h2>
+<p>${esc(String(note).trim())}</p>
+
+<footer>Night Crew never commits, pushes or merges. Candidates passed local checks only; nothing is merge-ready unless a SonarCloud quality gate passes on the pushed branch/PR. Markdown report: <code>${esc(id)}.md</code>.</footer>
+</main>
+</body>
+</html>
+`
 }
 
 // ---------- Omega agents ----------
 const tools = new ToolRegistry()
 const stageTools = {
   scout: { name: 'scout_fetch_issues', description: 'Fetch open SonarQube Cloud issues for the project, queue them by severity and classify each as fixable or needs-human.', execute: scoutFetchIssues },
-  fixer: { name: 'fixer_run_batch', description: 'Send fixable issues to Tirion one at a time, up to MAX_FIXES, and record exit code and git diff --stat. In DRY_RUN it only logs the commands.', execute: fixerRunBatch },
+  fixer: { name: 'fixer_run_batch', description: 'Send fixable issues not attempted in earlier runs to Tirion one at a time, up to MAX_FIXES, and record exit code and git diff --stat. In DRY_RUN it only logs the commands.', execute: fixerRunBatch },
   verifier: { name: 'verifier_check', description: 'Check each fix: the target still loads with node, the diff is non-empty and touches only the issue file. Never commits, pushes or merges.', execute: verifierCheck },
 }
 for (const tool of Object.values(stageTools)) {
